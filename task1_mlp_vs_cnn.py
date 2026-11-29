@@ -29,13 +29,18 @@ BATCH_SIZE = 128                # images the network sees before each weight upd
 MLP_HIDDEN_SIZES = [1024, 512]  # neurons in each hidden layer; list length = number of hidden layers
 MLP_LEARNING_RATE = 5e-4        # size of each weight update
 MLP_EPOCHS = 20                 # full passes over the training set
+# Regularization of the MLP (same ideas as for the CNN below).
+MLP_AUGMENT = True              # randomly flip and shift every training image, new each epoch
+MLP_DROPOUT = 0.2               # fraction of neurons switched off at random after each hidden layer (0 = off)
+MLP_BATCHNORM = True            # normalize the output of each hidden layer over the batch
+MLP_COSINE_LR = True            # lower the learning rate smoothly towards 0 during training
 
 # CNN
 CNN_CHANNELS = [64, 128, 256, 512]  # filters in each conv layer; list length = number of conv layers
 CNN_KERNEL_SIZE = 3             # each filter covers KERNEL x KERNEL pixels (use an odd number)
 CNN_FC_SIZE = 256               # neurons in the fully connected hidden layer after the conv layers
 CNN_LEARNING_RATE = 1e-3        # size of each weight update
-CNN_EPOCHS = 50                # full passes over the training set
+CNN_EPOCHS = 390                # full passes over the training set
 # Regularization of the CNN: these fight overfitting, so the network can train
 # for more epochs and still improve on images it did not learn from.
 CNN_AUGMENT = True              # randomly flip and shift every training image, new each epoch
@@ -108,15 +113,18 @@ test_loader = DataLoader(TensorDataset(x_test, y_test), batch_size=BATCH_SIZE)
 # 4. Model 1: Multi-Layer Perceptron
 # =============================================================================
 class MLP(nn.Module):
-    """Fully connected network: flatten -> [Linear -> ReLU] per hidden layer -> Linear.
+    """Fully connected network:
+    flatten -> [Linear -> BatchNorm -> ReLU -> Dropout] per hidden layer -> Linear.
 
     hidden_sizes: list with the number of neurons of each hidden layer,
                   e.g. [1024, 512] builds 3072 -> 1024 -> 512 -> 10.
+    dropout:      probability of switching off each neuron of a hidden layer.
+    batchnorm:    if True, add a BatchNorm layer after each hidden Linear layer.
     Input:  batch of images, shape (batch, 3, 32, 32).
     Output: one score per class (logits), shape (batch, 10).
     """
 
-    def __init__(self, hidden_sizes):
+    def __init__(self, hidden_sizes, dropout=0.0, batchnorm=False):
         super().__init__()
         # Flatten turns each (3, 32, 32) image into one vector of 3072 numbers.
         # Every pixel becomes a separate input feature; its position is lost.
@@ -125,10 +133,19 @@ class MLP(nn.Module):
         for hidden in hidden_sizes:
             # Linear: every neuron computes a weighted sum of all its inputs + bias.
             layers.append(nn.Linear(in_features, hidden))
+            # BatchNorm1d: normalizes the output of each neuron over the batch
+            # (mean 0, std 1, then a learned scale and shift). Keeps the values
+            # in a stable range, so training is faster and less sensitive.
+            if batchnorm:
+                layers.append(nn.BatchNorm1d(hidden))
             # ReLU: the nonlinearity max(0, x). Without it, stacked linear
             # layers would collapse into a single linear layer.
             layers.append(nn.ReLU())
-            in_features = hidden                    # this layer's output feeds the next one
+            # Dropout: during training, sets each value to 0 with probability
+            # `dropout`, so the network cannot rely on any single neuron and
+            # memorizes less. Switched off automatically in evaluation mode.
+            layers.append(nn.Dropout(dropout))
+            in_features = hidden                   # this layer's output feeds the next one
         # Output layer: 10 scores, one per class. No softmax here because
         # the loss function (CrossEntropyLoss) applies it internally.
         layers.append(nn.Linear(in_features, 10))
@@ -331,8 +348,9 @@ def train_model(name, model, learning_rate, epochs, augment=False, cosine_lr=Fal
 # 7. Run: build each network from the hyperparameters above and train it
 # =============================================================================
 if __name__ == "__main__":
-    mlp = MLP(MLP_HIDDEN_SIZES)
-    train_model("MLP", mlp, MLP_LEARNING_RATE, MLP_EPOCHS)
+    mlp = MLP(MLP_HIDDEN_SIZES, MLP_DROPOUT, MLP_BATCHNORM)
+    train_model("MLP", mlp, MLP_LEARNING_RATE, MLP_EPOCHS,
+                augment=MLP_AUGMENT, cosine_lr=MLP_COSINE_LR)
 
     cnn = CNN(CNN_CHANNELS, CNN_KERNEL_SIZE, CNN_FC_SIZE, CNN_DROPOUT)
     train_model("CNN", cnn, CNN_LEARNING_RATE, CNN_EPOCHS,
