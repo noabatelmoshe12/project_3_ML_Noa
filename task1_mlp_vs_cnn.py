@@ -31,11 +31,11 @@ MLP_LEARNING_RATE = 5e-4        # size of each weight update
 MLP_EPOCHS = 20                 # full passes over the training set
 
 # CNN
-CNN_CHANNELS = [32, 64, 128]    # filters in each conv layer; list length = number of conv layers
+CNN_CHANNELS = [64, 128, 256, 512]  # filters in each conv layer; list length = number of conv layers
 CNN_KERNEL_SIZE = 3             # each filter covers KERNEL x KERNEL pixels (use an odd number)
 CNN_FC_SIZE = 256               # neurons in the fully connected hidden layer after the conv layers
 CNN_LEARNING_RATE = 1e-3        # size of each weight update
-CNN_EPOCHS = 20                 # full passes over the training set
+CNN_EPOCHS = 50                # full passes over the training set
 # Regularization of the CNN: these fight overfitting, so the network can train
 # for more epochs and still improve on images it did not learn from.
 CNN_AUGMENT = True              # randomly flip and shift every training image, new each epoch
@@ -177,7 +177,7 @@ class CNN(nn.Module):
         self.features = nn.Sequential(*blocks)
 
         # ---- Classifier: fully connected layers on top of the features ----
-        # Each pooling halves the image side: 32 -> 16 -> 8 -> 4 for three conv layers.
+        # Each pooling halves the image side: 32 -> 16 -> 8 -> 4 -> 2 for four conv layers.
         side = 32 // (2 ** len(channels))
         # Dropout: during training, sets each value to 0 with probability
         # `dropout`. The network cannot rely on any single neuron, so it
