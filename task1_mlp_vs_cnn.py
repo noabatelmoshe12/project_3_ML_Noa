@@ -36,6 +36,11 @@ CNN_KERNEL_SIZE = 3             # each filter covers KERNEL x KERNEL pixels (use
 CNN_FC_SIZE = 256               # neurons in the fully connected hidden layer after the conv layers
 CNN_LEARNING_RATE = 1e-3        # size of each weight update
 CNN_EPOCHS = 20                 # full passes over the training set
+# Regularization of the CNN: these fight overfitting, so the network can train
+# for more epochs and still improve on images it did not learn from.
+CNN_AUGMENT = True              # randomly flip and shift every training image, new each epoch
+CNN_DROPOUT = 0.4               # fraction of neurons switched off at random in the FC layers (0 = off)
+CNN_COSINE_LR = True            # lower the learning rate smoothly towards 0 during training
 
 # =============================================================================
 # 2. Setup
@@ -139,16 +144,17 @@ class MLP(nn.Module):
 # =============================================================================
 class CNN(nn.Module):
     """Convolutional network: [Conv -> BatchNorm -> ReLU -> MaxPool] per conv layer,
-    then flatten -> Linear -> ReLU -> Linear.
+    then flatten -> Dropout -> Linear -> ReLU -> Dropout -> Linear.
 
     channels:    list with the number of filters of each conv layer.
     kernel_size: side of the square filter, in pixels.
     fc_size:     neurons in the fully connected hidden layer.
+    dropout:     probability of switching off each neuron in the classifier.
     Input:  batch of images, shape (batch, 3, 32, 32).
     Output: one score per class (logits), shape (batch, 10).
     """
 
-    def __init__(self, channels, kernel_size, fc_size):
+    def __init__(self, channels, kernel_size, fc_size, dropout=0.0):
         super().__init__()
 
         # ---- Feature extractor: the convolutional blocks ----
@@ -173,10 +179,15 @@ class CNN(nn.Module):
         # ---- Classifier: fully connected layers on top of the features ----
         # Each pooling halves the image side: 32 -> 16 -> 8 -> 4 for three conv layers.
         side = 32 // (2 ** len(channels))
+        # Dropout: during training, sets each value to 0 with probability
+        # `dropout`. The network cannot rely on any single neuron, so it
+        # memorizes less. It is switched off automatically in evaluation mode.
         self.classifier = nn.Sequential(
             nn.Flatten(),                                       # (channels, side, side) -> vector
+            nn.Dropout(dropout),
             nn.Linear(in_channels * side * side, fc_size),
             nn.ReLU(),
+            nn.Dropout(dropout),
             nn.Linear(fc_size, 10),                             # 10 class scores
         )
 
@@ -188,16 +199,56 @@ class CNN(nn.Module):
 # =============================================================================
 # 6. Training and evaluation
 # =============================================================================
-def train_one_epoch(model, loader, loss_fn, optimizer):
+def augment_batch(x):
+    """Data augmentation: return a randomly changed copy of a batch of images.
+
+    Each image is, independently of the others:
+      - mirrored left-right with probability 0.5, and
+      - shifted by up to 4 pixels in each direction (random crop).
+    A mirrored or shifted cat is still a cat, so the labels stay the same.
+    The network sees a slightly different version of every image in every
+    epoch, which makes it much harder to memorize the training set.
+
+    x: tensor of shape (batch, 3, 32, 32). Returns a tensor of the same shape.
+    """
+    n = x.shape[0]
+
+    # Horizontal flip: flip(3) reverses the width axis. `mirrored` picks,
+    # per image, whether to keep the flipped or the original version.
+    mirrored = torch.rand(n, device=x.device) < 0.5
+    x = torch.where(mirrored[:, None, None, None], x.flip(3), x)
+
+    # Random crop: add a 4-pixel border of zeros on every side (32x32 -> 40x40)
+    # and cut a 32x32 window at a random position. The images are normalized,
+    # so 0 is the average color and the border is a neutral gray.
+    padded = nn.functional.pad(x, (4, 4, 4, 4))
+    top = torch.randint(0, 9, (n,), device=x.device)       # window offset of each image, 0..8
+    left = torch.randint(0, 9, (n,), device=x.device)
+    pixels = torch.arange(32, device=x.device)
+    rows = (top[:, None] + pixels)[:, :, None]             # (n, 32, 1): rows to take from each image
+    cols = (left[:, None] + pixels)[:, None, :]            # (n, 1, 32): columns to take from each image
+    images = torch.arange(n, device=x.device)[:, None, None]
+    # Indexing with three index tensors picks one window per image; the color
+    # axis lands last, so permute moves it back to (batch, color, height, width).
+    return padded[images, :, rows, cols].permute(0, 3, 1, 2)
+
+
+def train_one_epoch(model, loader, loss_fn, optimizer, augment=False):
     """Train the model for one full pass over the data in `loader`.
 
+    augment: if True, every batch goes through augment_batch first. The
+             training loss and accuracy are then measured on the changed
+             images, so they come out worse than the validation numbers.
+             That is expected and is not a sign of a problem.
     Returns the mean loss and the accuracy (fraction of correct predictions)
     over that pass.
     """
-    model.train()                        # training mode: BatchNorm uses the statistics of each batch
+    model.train()                        # training mode: BatchNorm uses each batch's statistics, Dropout is on
     total_loss, total_correct, total_images = 0.0, 0, 0
     for x, y in loader:                  # x: batch of images, y: their correct labels
         x, y = x.to(device), y.to(device)
+        if augment:
+            x = augment_batch(x)
 
         # 1. Forward pass: compute the 10 class scores of every image in the batch.
         scores = model(x)
@@ -226,7 +277,7 @@ def evaluate(model, loader, loss_fn):
 
     Nothing is learned here: there is no backpropagation and no weight update.
     """
-    model.eval()                         # evaluation mode: BatchNorm uses its running averages
+    model.eval()                         # evaluation mode: BatchNorm uses its running averages, Dropout is off
     total_loss, total_correct, total_images = 0.0, 0, 0
     with torch.no_grad():                # do not track gradients: saves time and memory
         for x, y in loader:
@@ -239,9 +290,12 @@ def evaluate(model, loader, loss_fn):
     return total_loss / total_images, total_correct / total_images
 
 
-def train_model(name, model, learning_rate, epochs):
+def train_model(name, model, learning_rate, epochs, augment=False, cosine_lr=False):
     """Train `model` for `epochs` epochs and print its progress.
 
+    augment:   apply data augmentation to the training batches.
+    cosine_lr: lower the learning rate along a cosine curve, from
+               `learning_rate` at the first epoch to almost 0 at the last.
     After every epoch prints the loss and accuracy on the training set and on
     the validation set. After the last epoch prints the test accuracy.
     """
@@ -253,10 +307,18 @@ def train_model(name, model, learning_rate, epochs):
     # Adam: gradient descent with momentum and a separate adaptive step size
     # for every weight.
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    # Learning-rate schedule: large steps at the start to learn fast, small
+    # steps at the end to settle into a good solution instead of jumping
+    # around it. T_max=epochs spreads the decrease over the whole training.
+    scheduler = None
+    if cosine_lr:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     for epoch in range(1, epochs + 1):
-        train_loss, train_acc = train_one_epoch(model, train_loader, loss_fn, optimizer)
+        train_loss, train_acc = train_one_epoch(model, train_loader, loss_fn, optimizer, augment)
         val_loss, val_acc = evaluate(model, val_loader, loss_fn)
+        if scheduler is not None:
+            scheduler.step()                 # set the learning rate of the next epoch
         print(f"epoch {epoch:2d} | train loss {train_loss:.3f} acc {train_acc:.3f}"
               f" | val loss {val_loss:.3f} acc {val_acc:.3f}")
 
@@ -272,5 +334,6 @@ if __name__ == "__main__":
     mlp = MLP(MLP_HIDDEN_SIZES)
     train_model("MLP", mlp, MLP_LEARNING_RATE, MLP_EPOCHS)
 
-    cnn = CNN(CNN_CHANNELS, CNN_KERNEL_SIZE, CNN_FC_SIZE)
-    train_model("CNN", cnn, CNN_LEARNING_RATE, CNN_EPOCHS)
+    cnn = CNN(CNN_CHANNELS, CNN_KERNEL_SIZE, CNN_FC_SIZE, CNN_DROPOUT)
+    train_model("CNN", cnn, CNN_LEARNING_RATE, CNN_EPOCHS,
+                augment=CNN_AUGMENT, cosine_lr=CNN_COSINE_LR)
