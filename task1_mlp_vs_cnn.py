@@ -26,12 +26,12 @@ VAL_SIZE = 5000                 # training images held out for validation (not l
 BATCH_SIZE = 128                # images the network sees before each weight update
 
 # MLP
-MLP_HIDDEN_SIZES = [1024, 512]  # neurons in each hidden layer; list length = number of hidden layers
+MLP_HIDDEN_SIZES = [2048, 1024, 512]  # neurons in each hidden layer; list length = number of hidden layers
 MLP_LEARNING_RATE = 5e-4        # size of each weight update
-MLP_EPOCHS = 20                 # full passes over the training set
+MLP_EPOCHS = 30                 # full passes over the training set
 # Regularization of the MLP (same ideas as for the CNN below).
-MLP_AUGMENT = True              # randomly flip and shift every training image, new each epoch
-MLP_DROPOUT = 0.2               # fraction of neurons switched off at random after each hidden layer (0 = off)
+MLP_AUGMENT = "flip"            # "flip" = mirror only (shifting hurts an MLP), True = mirror + shift, False = off
+MLP_DROPOUT = 0.3               # fraction of neurons switched off at random after each hidden layer (0 = off)
 MLP_BATCHNORM = True            # normalize the output of each hidden layer over the batch
 MLP_COSINE_LR = True            # lower the learning rate smoothly towards 0 during training
 
@@ -264,8 +264,14 @@ def train_one_epoch(model, loader, loss_fn, optimizer, augment=False):
     total_loss, total_correct, total_images = 0.0, 0, 0
     for x, y in loader:                  # x: batch of images, y: their correct labels
         x, y = x.to(device), y.to(device)
-        if augment:
+
+        if augment == "flip":
+            # mirror only: an MLP has no notion of a shifted pixel, so random crops hurt it
+            mirrored = torch.rand(x.shape[0], device=x.device) < 0.5
+            x = torch.where(mirrored[:, None, None, None], x.flip(3), x)
+        elif augment:
             x = augment_batch(x)
+        
 
         # 1. Forward pass: compute the 10 class scores of every image in the batch.
         scores = model(x)
